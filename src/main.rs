@@ -577,6 +577,270 @@ fn render(world: &World, out: &mut String) {
     }
 }
 
+// ---- animated GIF export (pure std: palette + LZW, no crates) ---------------
+
+/// A 256-entry palette: 16 biomass levels x 16 loam levels, coloured by the
+/// same function the live renderer uses, so the GIF matches the terminal.
+fn build_palette() -> [(u8, u8, u8); 256] {
+    let mut pal = [(0u8, 0u8, 0u8); 256];
+    for bi in 0..16usize {
+        for ni in 0..16usize {
+            let b = bi as f32 / 15.0;
+            let n = (ni as f32 / 15.0) * 1.5; // cell_color rescales by /1.5
+            pal[bi * 16 + ni] = cell_color(b, n);
+        }
+    }
+    pal
+}
+
+/// Map a cell's (biomass, loam) to its palette index.
+#[inline]
+fn pal_index(b: f32, n: f32) -> u8 {
+    let bi = (b.clamp(0.0, 1.0) * 15.0).round() as usize;
+    let ni = ((n / 1.5).clamp(0.0, 1.0) * 15.0).round() as usize;
+    (bi * 16 + ni) as u8
+}
+
+/// LSB-first bit packer for GIF's LZW code stream.
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+impl BitWriter {
+    fn new() -> Self {
+        BitWriter { out: Vec::new(), acc: 0, nbits: 0 }
+    }
+    fn put(&mut self, code: u32, len: u32) {
+        self.acc |= code << self.nbits;
+        self.nbits += len;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xFF) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+/// GIF variable-width LZW compression of one frame's indices.
+fn lzw_compress(indices: &[u8], min_code_size: u32) -> Vec<u8> {
+    let clear = 1u32 << min_code_size;
+    let eoi = clear + 1;
+    let mut bw = BitWriter::new();
+    let mut code_size = min_code_size + 1;
+
+    // dictionary: maps (prefix, next-byte) -> code
+    let mut dict: std::collections::HashMap<(u32, u8), u32> = std::collections::HashMap::new();
+    let mut next_code = eoi + 1;
+    let reset = |d: &mut std::collections::HashMap<(u32, u8), u32>| {
+        d.clear();
+    };
+
+    bw.put(clear, code_size);
+    if indices.is_empty() {
+        bw.put(eoi, code_size);
+        return bw.finish();
+    }
+    let mut prefix = indices[0] as u32;
+    for &k in &indices[1..] {
+        if let Some(&code) = dict.get(&(prefix, k)) {
+            prefix = code;
+        } else {
+            // Emit the prefix at the CURRENT width first...
+            bw.put(prefix, code_size);
+            // ...then widen, so the new width takes effect on the next code
+            // (this emit-before-widen ordering is what spec decoders expect).
+            if next_code == (1 << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+            dict.insert((prefix, k), next_code);
+            next_code += 1;
+            if next_code >= 4096 {
+                bw.put(clear, code_size);
+                reset(&mut dict);
+                next_code = eoi + 1;
+                code_size = min_code_size + 1;
+            }
+            prefix = k as u32;
+        }
+    }
+    bw.put(prefix, code_size);
+    bw.put(eoi, code_size);
+    bw.finish()
+}
+
+/// GIF variable-width LZW decompression — used only to self-test the encoder
+/// (and as a second, independent implementation of the width-growth timing).
+#[cfg(test)]
+fn lzw_decompress(data: &[u8], min_code_size: u32) -> Vec<u8> {
+    let clear = 1u32 << min_code_size;
+    let eoi = clear + 1;
+    // bit reader, LSB-first
+    let mut bitpos = 0usize;
+    let read = |bitpos: &mut usize, len: u32| -> u32 {
+        let mut v = 0u32;
+        for i in 0..len {
+            let byte = data.get(*bitpos / 8).copied().unwrap_or(0) as u32;
+            let bit = (byte >> (*bitpos % 8)) & 1;
+            v |= bit << i;
+            *bitpos += 1;
+        }
+        v
+    };
+
+    let mut code_size = min_code_size + 1;
+    let mut table: Vec<Vec<u8>> = (0..clear).map(|i| vec![i as u8]).collect();
+    table.push(Vec::new()); // clear
+    table.push(Vec::new()); // eoi
+    let mut out = Vec::new();
+    let mut prev: Option<usize> = None;
+
+    loop {
+        let code = read(&mut bitpos, code_size);
+        if code == clear {
+            table.truncate((eoi + 1) as usize);
+            code_size = min_code_size + 1;
+            prev = None;
+            continue;
+        }
+        if code == eoi {
+            break;
+        }
+        let entry = if (code as usize) < table.len() {
+            table[code as usize].clone()
+        } else {
+            // code == table.len(): prev's string + its own first byte
+            let p = table[prev.unwrap()].clone();
+            let mut e = p.clone();
+            e.push(p[0]);
+            e
+        };
+        out.extend_from_slice(&entry);
+        if let Some(pv) = prev {
+            let mut new_entry = table[pv].clone();
+            new_entry.push(entry[0]);
+            table.push(new_entry);
+            if table.len() == (1usize << code_size) && code_size < 12 {
+                code_size += 1;
+            }
+        }
+        prev = Some(code as usize);
+    }
+    out
+}
+
+/// Write LZW bytes as GIF sub-blocks (<=255 bytes each, 0x00 terminator).
+fn write_subblocks(out: &mut Vec<u8>, data: &[u8]) {
+    for chunk in data.chunks(255) {
+        out.push(chunk.len() as u8);
+        out.extend_from_slice(chunk);
+    }
+    out.push(0x00);
+}
+
+/// Assemble a looping animated GIF from indexed frames (each `gw*gh`, scaled up
+/// by `scale`). `delay_cs` is the per-frame delay in centiseconds.
+fn write_gif(
+    path: &str,
+    gw: usize,
+    gh: usize,
+    scale: usize,
+    palette: &[(u8, u8, u8); 256],
+    frames: &[Vec<u8>],
+    delay_cs: u16,
+) -> io::Result<()> {
+    let pw = gw * scale;
+    let ph = gh * scale;
+    let mut f = Vec::new();
+
+    // Header + Logical Screen Descriptor
+    f.extend_from_slice(b"GIF89a");
+    f.extend_from_slice(&(pw as u16).to_le_bytes());
+    f.extend_from_slice(&(ph as u16).to_le_bytes());
+    f.push(0xF7); // global color table, 256 entries, 8-bit colour
+    f.push(0x00); // background colour index
+    f.push(0x00); // pixel aspect ratio
+    for &(r, g, b) in palette.iter() {
+        f.push(r);
+        f.push(g);
+        f.push(b);
+    }
+
+    // NETSCAPE2.0 loop-forever extension
+    f.extend_from_slice(&[0x21, 0xFF, 0x0B]);
+    f.extend_from_slice(b"NETSCAPE2.0");
+    f.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+
+    let mut scaled = vec![0u8; pw * ph];
+    for frame in frames {
+        // upscale grid indices to pixels
+        for y in 0..ph {
+            let sy = (y / scale) * gw;
+            let row = y * pw;
+            for x in 0..pw {
+                scaled[row + x] = frame[sy + x / scale];
+            }
+        }
+        // Graphic Control Extension (disposal=1, no transparency)
+        f.extend_from_slice(&[0x21, 0xF9, 0x04, 0x04]);
+        f.extend_from_slice(&delay_cs.to_le_bytes());
+        f.extend_from_slice(&[0x00, 0x00]);
+        // Image Descriptor (full frame, no local color table)
+        f.push(0x2C);
+        f.extend_from_slice(&[0, 0, 0, 0]); // left, top
+        f.extend_from_slice(&(pw as u16).to_le_bytes());
+        f.extend_from_slice(&(ph as u16).to_le_bytes());
+        f.push(0x00);
+        // Image data
+        f.push(0x08); // LZW minimum code size
+        let lzw = lzw_compress(&scaled, 8);
+        write_subblocks(&mut f, &lzw);
+    }
+
+    f.push(0x3B); // trailer
+    std::fs::write(path, &f)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Round-trip random index streams through LZW. Exercises code-width
+    /// growth (>254 distinct strings) and a full dictionary reset (>4096).
+    #[test]
+    fn lzw_roundtrip() {
+        // a cheap deterministic pseudo-random stream with structure
+        let mut rng = Rng::new(0xC0FFEE);
+        for &len in &[0usize, 1, 2, 5, 100, 4095, 4096, 4097, 20_000, 70_000] {
+            for &modulus in &[2u64, 7, 16, 64, 200, 256] {
+                let mut data = Vec::with_capacity(len);
+                let mut run = 0u8;
+                for i in 0..len {
+                    // mix runs (long repeats) with noise to stress the dictionary
+                    if i % 37 == 0 {
+                        run = (rng.next_u64() % modulus) as u8;
+                    }
+                    let v = if rng.unit() < 0.5 {
+                        run
+                    } else {
+                        (rng.next_u64() % modulus) as u8
+                    };
+                    data.push(v);
+                }
+                let packed = lzw_compress(&data, 8);
+                let back = lzw_decompress(&packed, 8);
+                assert_eq!(back, data, "len={len} modulus={modulus}");
+            }
+        }
+    }
+}
+
 // ---- main -------------------------------------------------------------------
 
 fn main() {
@@ -592,6 +856,10 @@ fn main() {
     let mut stride = 10u64;
     let mut preset = String::new();
     let mut field = String::from("life");
+    let mut gif_path = String::new();
+    let mut scale = 3usize;
+    let mut warmup = 0u64;
+    let mut frames = 150u64;
     let mut overrides: Vec<(String, f32)> = Vec::new();
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -612,6 +880,10 @@ fn main() {
             "--stride" => { i += 1; stride = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(stride); }
             "--preset" => { i += 1; preset = args.get(i).cloned().unwrap_or_default(); }
             "--field" => { i += 1; field = args.get(i).cloned().unwrap_or(field); }
+            "--gif" => { i += 1; gif_path = args.get(i).cloned().unwrap_or_default(); }
+            "--scale" => { i += 1; scale = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(scale); }
+            "--warmup" => { i += 1; warmup = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(warmup); }
+            "--frames" => { i += 1; frames = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(frames); }
             "--set" => {
                 i += 1;
                 if let Some(kv) = args.get(i) {
@@ -698,6 +970,41 @@ fn main() {
 
     let mut world = World::new(w, h, seed);
     world.p = params.clone();
+
+    if !gif_path.is_empty() {
+        // Render a looping animated GIF: run past the colonisation transient,
+        // then capture `frames` frames, `stride` steps apart.
+        let palette = build_palette();
+        for _ in 0..warmup {
+            world.step();
+        }
+        let stride = stride.max(1);
+        let mut captured: Vec<Vec<u8>> = Vec::with_capacity(frames as usize);
+        for _ in 0..frames {
+            for _ in 0..stride {
+                world.step();
+            }
+            let mut idx = vec![0u8; w * h];
+            for j in 0..w * h {
+                idx[j] = pal_index(world.bio[j], world.loam[j]);
+            }
+            captured.push(idx);
+        }
+        let delay_cs = (delay_ms / 10).max(2) as u16;
+        match write_gif(&gif_path, w, h, scale, &palette, &captured, delay_cs) {
+            Ok(()) => {
+                let bytes = std::fs::metadata(&gif_path).map(|m| m.len()).unwrap_or(0);
+                println!(
+                    "wrote {gif_path}: {}x{}px, {frames} frames, {} KiB",
+                    w * scale,
+                    h * scale,
+                    bytes / 1024
+                );
+            }
+            Err(e) => eprintln!("loam: failed to write {gif_path}: {e}"),
+        }
+        return;
+    }
 
     if headless {
         // CSV time series to stdout, no terminal control codes.

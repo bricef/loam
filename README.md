@@ -2,6 +2,13 @@
 
 *A cellular world that remembers.*
 
+![loam, the `ancestral` regime](docs/loam.gif)
+
+<sub>The `ancestral` regime: living fronts (green→gold) churn over soil (brown)
+that darkens where it has been stripped bare. Rendered straight from the
+simulation — the GIF encoder is hand-written in the same zero-dependency
+binary. Or watch it in your own terminal:</sub>
+
 ```
                   ..         =+==+           -.          =*:-.... ...   =-::
   -++            .-..          ..                       -*:+     ...::  =:..
@@ -111,7 +118,13 @@ loam --ascii    --stride 200          # downsampled ASCII frames (no truecolor)
 loam --ascii    --field mem           # render the deep-time sediment map instead
 loam --ascii    --field loam          # render the soil/nutrient layer
 loam --sweep                          # grid-search params, ranked by excitability
+loam --gif out.gif --preset ancestral --warmup 1200 --frames 100 --stride 3 --scale 3
+                                      # export a looping animated GIF
 ```
+
+The GIF exporter is pure `std` — palette, LZW, and the animation blocks are all
+hand-written in the binary, so loam stays dependency-free even for its own
+demo. The header image above was produced by exactly the command shown.
 
 The sediment view (`--field mem`) is worth a look after a long run: where the
 live view is a churning instant, the sediment is a soft topography of ridges
