@@ -17,14 +17,18 @@ Most cellular automata are amnesiac: every frame overwrites the last. `loam`
 is built around the opposite idea — a world where life leaves *traces*, and
 those traces decide what gets to live next.
 
-Two coupled fields share a toroidal grid:
+Three fields share a toroidal grid:
 
 - **biomass** `b ∈ [0,1]` — the living layer.
-- **loam** `n ≥ 0` — the memory layer: nutrient left behind by everything that
-  has died on that spot.
+- **loam** `n ≥ 0` — the *short* memory: nutrient left behind by everything
+  that has died on that spot. It decays back toward bedrock, so it forgets.
+- **sediment** `mem ≥ 0` — the *deep* memory: a permanent record that
+  integrates all the life that has ever flourished at each spot and never
+  forgets. Strata, building up over geological time.
 
 The dead enrich the soil; the enriched soil shapes the living. Left alone, the
-world organises itself, with no pattern written in by hand.
+world organises itself, with no pattern written in by hand. The surface churns
+and forgets; underneath, an indelible history accumulates.
 
 ## The rules
 
@@ -40,12 +44,14 @@ death    = (mortality
             + starve · max(0, starve_thr − n)/…  # soil stripped bare
            ) · b
 
+bed      = bedrock + ancestry · tanh(mem)        # old ground weathers richer
 b'  = clamp(b + dt·(growth − death), 0, 1)
 n'  = max(0, n + dt·( death·yield                # the dead feed the soil
                      − growth·uptake             # the living strip it
                      − leach·n                   # slow loss
                      + diffuse·(n̄ − n)           # nutrient spreads
-                     + regen·(bedrock − n) ))     # bedrock weathers back
+                     + regen·(bed − n) ))         # bedrock weathers back
+mem' = mem + dt·mem_rate·b                        # permanent record, never lost
 ```
 
 Plus a rare **spore**: empty, rich ground (`n > spore_min`) occasionally wakes
@@ -82,6 +88,7 @@ where life has rested — the world's memory, visible.
 | `waves`      | *(default)* perpetual expanding fronts that collide and curl into spirals over recovering ground. Never saturates, never dies. |
 | `fizz`       | sharp starvation crashes blooms early — the world sparkles with small, short-lived colonies, like a bacterial culture. |
 | `rings`      | no starvation, no spores: expanding waves pin into stationary hollow **ring solitons** and hold that shape indefinitely. |
+| `ancestral`  | the permanent sediment feeds gently back: ground that long carried life grows richer and draws life home. Larger, persistent spirals trace lineages of place. Push `ancestry` higher and the past overwhelms the present — the world ossifies. |
 | `succession` | one dramatic sweep of circular wavefronts colonising the whole world, then settling. A grand transient. |
 
 ### Tuning
@@ -93,15 +100,23 @@ cargo run --release -- --set starve=0.6 --set spore=0.00002 --set regen=0.04
 ```
 
 Parameters: `growth spread self_seed seed_thr mortality crowd crowd_thr
-starve starve_thr uptake yield leach diffuse regen bedrock spore spore_min dt`.
+starve starve_thr uptake yield leach diffuse regen bedrock spore spore_min
+mem_rate ancestry dt`.
 
 ### Exploration modes
 
 ```sh
-loam --headless --stride 50      # CSV time series of the field statistics
-loam --ascii    --stride 200     # downsampled ASCII frames (no truecolor needed)
-loam --sweep                     # grid-search parameters, ranked by "excitability"
+loam --headless --stride 50           # CSV time series of the field statistics
+loam --ascii    --stride 200          # downsampled ASCII frames (no truecolor)
+loam --ascii    --field mem           # render the deep-time sediment map instead
+loam --ascii    --field loam          # render the soil/nutrient layer
+loam --sweep                          # grid-search params, ranked by excitability
 ```
+
+The sediment view (`--field mem`) is worth a look after a long run: where the
+live view is a churning instant, the sediment is a soft topography of ridges
+and basins built up over thousands of steps — and it exposes structure the
+surface hides, like the dense deposits left by long-lived spiral cores.
 
 ## The hunt
 

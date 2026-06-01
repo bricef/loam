@@ -47,6 +47,7 @@ struct World {
     h: usize,
     bio: Vec<f32>,  // biomass, [0,1]
     loam: Vec<f32>, // nutrient, >= 0
+    mem: Vec<f32>,  // sediment: permanent record of all life ever, never forgets
     // scratch buffers so a step is double-buffered
     bio2: Vec<f32>,
     loam2: Vec<f32>,
@@ -73,6 +74,8 @@ struct Params {
     bedrock: f32,   // target loam level that regen pulls toward
     spore: f32,     // spontaneous-ignition rate on empty, fertile ground
     spore_min: f32, // minimum loam for a spore to take (only rich ground sprouts)
+    mem_rate: f32,  // how fast living biomass lays down permanent sediment
+    ancestry: f32,  // how strongly old sediment makes ground a touch more fertile
     dt: f32,
 }
 
@@ -102,6 +105,8 @@ impl Default for Params {
             bedrock: 1.00,
             spore: 0.00004, // dormant spores in rich soil occasionally wake
             spore_min: 0.70,
+            mem_rate: 0.01, // sediment accumulates; observed, not fed back...
+            ancestry: 0.0,  // ...unless ancestry > 0 makes old ground fertile
             dt: 0.5,
         }
     }
@@ -129,6 +134,8 @@ impl Params {
             "bedrock" => self.bedrock = v,
             "spore" => self.spore = v,
             "spore_min" => self.spore_min = v,
+            "mem_rate" => self.mem_rate = v,
+            "ancestry" => self.ancestry = v,
             "dt" => self.dt = v,
             _ => return false,
         }
@@ -170,6 +177,15 @@ fn apply_preset(p: &mut Params, name: &str) {
             p.starve = 0.0;
             p.spore = 0.0;
         }
+        // Ancestral grounds: the permanent sediment feeds gently back, so
+        // ground that has long carried life weathers to richer soil and draws
+        // life back. Waves organise into larger, more persistent spirals that
+        // trace old lineages of place. Push ancestry higher and the past
+        // overwhelms the present — the world ossifies and stops changing.
+        "ancestral" => {
+            p.ancestry = 0.08;
+            p.mem_rate = 0.02;
+        }
         // Ecological succession: one dramatic sweep of expanding circular
         // wavefronts that colonise the whole world, then settle. A transient.
         "succession" => {
@@ -183,7 +199,9 @@ fn apply_preset(p: &mut Params, name: &str) {
             p.starve = 0.0;
             p.spore = 0.0;
         }
-        _ => eprintln!("loam: unknown preset '{name}' (try: waves, fizz, rings, succession)"),
+        _ => eprintln!(
+            "loam: unknown preset '{name}' (try: waves, fizz, rings, ancestral, succession)"
+        ),
     }
 }
 
@@ -220,6 +238,7 @@ impl World {
             h,
             bio,
             loam,
+            mem: vec![0.0; n],
             bio2: vec![0.0; n],
             loam2: vec![0.0; n],
             p: Params::default(),
@@ -287,11 +306,17 @@ impl World {
                 let consumed = growth * p.uptake;
                 let deposited = death * p.yield_;
                 let diff = p.diffuse * (nsum / 8.0 - n);
-                let regen = p.regen * (p.bedrock - n);
+                // Ancestry: ground that has long carried life weathers back to a
+                // slightly richer bedrock — a faint heritability of place. Off
+                // (ancestry = 0) by default, so sediment is pure observation.
+                let bedrock = p.bedrock + p.ancestry * (self.mem[i]).tanh();
+                let regen = p.regen * (bedrock - n);
                 let nn = (n + p.dt * (deposited - consumed - p.leach * n + diff + regen)).max(0.0);
 
                 self.bio2[i] = nb;
                 self.loam2[i] = nn;
+                // Sediment: a permanent record of life, laid down and never lost.
+                self.mem[i] += p.mem_rate * p.dt * b;
             }
         }
         std::mem::swap(&mut self.bio, &mut self.bio2);
@@ -566,6 +591,7 @@ fn main() {
     let mut ascii_snapshot = false;
     let mut stride = 10u64;
     let mut preset = String::new();
+    let mut field = String::from("life");
     let mut overrides: Vec<(String, f32)> = Vec::new();
     let mut seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -585,6 +611,7 @@ fn main() {
             "--ascii" => { ascii_snapshot = true; }
             "--stride" => { i += 1; stride = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(stride); }
             "--preset" => { i += 1; preset = args.get(i).cloned().unwrap_or_default(); }
+            "--field" => { i += 1; field = args.get(i).cloned().unwrap_or(field); }
             "--set" => {
                 i += 1;
                 if let Some(kv) = args.get(i) {
@@ -628,6 +655,15 @@ fn main() {
                 println!(
                     "--- step {t}  bio {mb:.3}  loam {ml:.3}  alive {alive_pct:.1}%  iface {ifc:.3} ---"
                 );
+                // pick the field to show and a scale that maps it into [0,1]
+                let (data, scale): (&[f32], f32) = match field.as_str() {
+                    "loam" => (&world.loam, 1.5),
+                    "mem" => {
+                        let mx = world.mem.iter().cloned().fold(0.0f32, f32::max);
+                        (&world.mem, mx.max(1e-6))
+                    }
+                    _ => (&world.bio, 1.0),
+                };
                 // downsample to <=90 cols x <=40 rows by block averaging
                 let cols = w.min(90);
                 let rows = h.min(40);
@@ -643,12 +679,12 @@ fn main() {
                                 let xx = rx * sx + dx;
                                 let yy = ry * sy + dy;
                                 if xx < w && yy < h {
-                                    acc += world.bio[yy * w + xx];
+                                    acc += data[yy * w + xx];
                                     cnt += 1.0;
                                 }
                             }
                         }
-                        let v = (acc / cnt.max(1.0)).clamp(0.0, 1.0);
+                        let v = (acc / cnt.max(1.0) / scale).clamp(0.0, 1.0);
                         let idx = ((v * (ramp.len() - 1) as f32).round() as usize)
                             .min(ramp.len() - 1);
                         line.push(ramp[idx] as char);
