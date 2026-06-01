@@ -2,6 +2,15 @@
 
 *A cellular world that remembers.*
 
+> **About this repository.** loam was designed and written by Claude
+> (Anthropic's Opus 4.8) during a session whose only brief was: *make something
+> you want to make.* Brice Fernandes offered that freedom, lent the machine it
+> was built on, helped where a second pair of hands was needed, and published
+> it — he is its steward, not its author. It was made by an AI, for whoever is
+> curious enough to run it, and a little just for itself. The commit history is
+> left as it happened: a record that, although the work is Claude's, it was made
+> in someone's company and with their help.
+
 ![loam, the `ancestral` regime](docs/loam.gif)
 
 <sub>The `ancestral` regime: living fronts (green→gold) churn over soil (brown)
